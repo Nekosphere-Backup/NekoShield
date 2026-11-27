@@ -42,9 +42,26 @@ class ToolsActivity : BaseActivity() {
         return Providers.byId(p.providerId)?.upstream ?: Providers.PRESETS[1].upstream
     }
 
+    /** The "System default" preset carries no host — resolve the network's
+     * real DNS servers the same way the service's systemResolve() does,
+     * otherwise InetAddress.getByName("") eats a 5s timeout and fails. */
+    private fun effectiveUpstream(): DnsResolver.Upstream {
+        val up = currentUpstream()
+        if (up.proto == DnsResolver.Proto.UDP && up.host.isEmpty()) {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val lp = cm.activeNetwork?.let { cm.getLinkProperties(it) }
+            val dns = lp?.dnsServers?.firstOrNull { it is Inet4Address }
+                ?: lp?.dnsServers?.firstOrNull()
+            dns?.hostAddress?.let {
+                return DnsResolver.Upstream(DnsResolver.Proto.UDP, it, 53, label = "System")
+            }
+        }
+        return up
+    }
+
     private fun testLookup() {
         val ctx = this
-        val up = currentUpstream()
+        val up = effectiveUpstream()
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val q = DnsMessage.buildQuery("example.com")
@@ -62,7 +79,7 @@ class ToolsActivity : BaseActivity() {
 
     private fun latencyCheck() {
         val ctx = this
-        val up = currentUpstream()
+        val up = effectiveUpstream()
         lifecycleScope.launch {
             val ms = withContext(Dispatchers.IO) {
                 val t = System.nanoTime()
@@ -116,7 +133,7 @@ class ToolsActivity : BaseActivity() {
                 lifecycleScope.launch {
                     val result = withContext(Dispatchers.IO) {
                         val q = DnsMessage.buildQuery(domain)
-                        DnsResolver.resolve(null, currentUpstream(), q, q.size)?.let {
+                        DnsResolver.resolve(null, effectiveUpstream(), q, q.size)?.let {
                             DnsMessage.describe(it)
                         }
                     }

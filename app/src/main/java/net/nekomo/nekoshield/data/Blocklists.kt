@@ -91,6 +91,9 @@ object Blocklists {
         if (i <= 0 || i >= entry.length - 1) return null
         val name = entry.substring(0, i)
         val url = entry.substring(i + 1)
+        // Lists land in the filter engine verbatim — cleartext downloads can
+        // be rewritten by anyone on the network, so https only.
+        if (!url.startsWith("https://")) return null
         return Remote("custom-" + Integer.toHexString(entry.hashCode()), name, url,
             url.substringAfter("://").substringBefore('/'), CAT_CUSTOM)
     }
@@ -99,7 +102,10 @@ object Blocklists {
     fun allLists(prefs: Prefs): List<Remote> =
         CATALOG + prefs.customLists.mapNotNull { customRemote(it) }
 
-    fun delete(ctx: Context, id: String) { file(ctx, id).delete() }
+    fun delete(ctx: Context, id: String) {
+        file(ctx, id).delete()
+        File(dir(ctx), "$id.count").delete()
+    }
 
     private fun dir(ctx: Context) = File(ctx.filesDir, "blocklists").apply { mkdirs() }
     private fun file(ctx: Context, id: String) = File(dir(ctx), "$id.txt")
@@ -131,6 +137,9 @@ object Blocklists {
             target.delete()
             tmp.renameTo(target)
         }
+        // Parsed-domain count stored as metadata so the UI never has to
+        // readLines() a multi-MB list just to display a number.
+        File(dir(ctx), "${remote.id}.count").writeText(domains.size.toString())
         domains.size
     }
 
@@ -161,8 +170,16 @@ object Blocklists {
         return out
     }
 
-    fun sizeOnDisk(ctx: Context, id: String): Int =
-        file(ctx, id).takeIf { it.exists() }?.readLines()?.size ?: 0
+    /** Bytes on disk — a cheap stat call safe on the UI thread (the old
+     * readLines() version could take seconds on a multi-MB list → ANR). */
+    fun sizeOnDisk(ctx: Context, id: String): Long =
+        file(ctx, id).takeIf { it.exists() }?.length() ?: 0
+
+    /** Parsed-domain count saved by update(); 0 when unknown (lists fetched
+     * before the sidecar existed, or lists placed on disk externally). */
+    fun domainCount(ctx: Context, id: String): Int =
+        File(dir(ctx), "$id.count").takeIf { it.exists() }
+            ?.runCatching { readText().trim().toInt() }?.getOrNull() ?: 0
 
     fun lastUpdate(ctx: Context, id: String): Long =
         file(ctx, id).takeIf { it.exists() }?.lastModified() ?: 0

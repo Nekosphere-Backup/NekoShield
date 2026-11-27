@@ -31,6 +31,9 @@ object DnsMessage {
         val flags = buf.short.toInt() and 0xFFFF
         val qd = buf.short.toInt() and 0xFFFF
         buf.short; buf.short; buf.short // an/ns/ar counts
+        // This is a *query* parser — refuse responses, other opcodes and
+        // questionless messages up front rather than relaying them upstream.
+        if (flags and 0x8000 != 0 || (flags shr 11) and 0xF != 0 || qd == 0) return null
         val qs = ArrayList<Question>(qd)
         for (i in 0 until qd) {
             val name = readName(buf) ?: return null
@@ -89,16 +92,22 @@ object DnsMessage {
         val qd = ((query[4].toInt() and 0xFF) shl 8) or (query[5].toInt() and 0xFF)
         // header(12) + the original question section
         val qEnd = questionSectionEnd(query, qLen)
+        // No usable question to echo: a header-only NXDOMAIN (id + flags, all
+        // counts zero) is still a valid wire message — claiming qdcount=1
+        // without emitting a question is not.
+        if (qd <= 0 || qd > 64 || qEnd <= 12) {
+            val r = ByteArray(12)
+            System.arraycopy(query, 0, r, 0, 2)         // id
+            r[2] = 0x81.toByte(); r[3] = 0x83.toByte()  // QR + RA + RCODE=3
+            return r
+        }
         val out = ByteArrayOutputStream(12 + (qEnd - 12))
         out.write(query, 0, 2)                              // id
         out.write(byteArrayOf(0x81.toByte(), 0x83.toByte())) // QR + RA + RCODE=3
         out.write(query, 4, 2)                              // qdcount (same)
         out.write(byteArrayOf(0, 0, 0, 0, 0, 0))            // an/ns/ar = 0
-        if (qEnd > 12) out.write(query, 12, qEnd - 12)      // echo question
-        val r = out.toByteArray()
-        // fix qdcount if it was insane
-        if (qd <= 0 || qd > 64) { r[4] = 0; r[5] = 1 }
-        return r
+        out.write(query, 12, qEnd - 12)                     // echo question
+        return out.toByteArray()
     }
 
     /** SERVFAIL — used when upstream resolution itself fails. */

@@ -82,7 +82,9 @@ object DnsResolver {
             s.soTimeout = 5000
             s.connect(InetSocketAddress(InetAddress.getByName(up.host), up.port))
             s.send(DatagramPacket(query, qLen, InetAddress.getByName(up.host), up.port))
-            val buf = ByteArray(4096)
+            // Max UDP DNS message is 65535 — a smaller buffer silently
+            // truncates large (e.g. DNSSEC) responses.
+            val buf = ByteArray(65535)
             val p = DatagramPacket(buf, buf.size)
             s.receive(p)
             DnsMessage.passthrough(query, qLen, buf, p.length)
@@ -94,12 +96,23 @@ object DnsResolver {
     private val dotSock = java.util.concurrent.ConcurrentHashMap<String, Socket>()
     private val dotLock = Any()
 
-    /** Drop every persistent DoT socket — call when the tunnel stops. */
+    /** Drop every persistent DoT socket + the protected DoH client — call when the tunnel stops. */
+    @Synchronized
     fun closePersistent() {
         synchronized(dotLock) {
             dotSock.values.forEach { runCatching { it.close() } }
             dotSock.clear()
         }
+        // httpProtected's connection pool and dispatcher threads are bound to
+        // the dying VpnService — shut them down so a restart builds a fresh
+        // client instead of reusing dead protected sockets.
+        httpProtected?.let {
+            it.dispatcher.executorService.shutdown()
+            it.connectionPool.evictAll()
+            it.cache?.close()
+        }
+        httpProtected = null
+        httpVpn = null
     }
 
     private fun dot(vpn: VpnService?, up: Upstream, query: ByteArray, qLen: Int): ByteArray? {

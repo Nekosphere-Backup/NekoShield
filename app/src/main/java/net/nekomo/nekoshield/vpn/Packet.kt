@@ -42,7 +42,14 @@ object Packet {
 
     /** Builds an IPv4+UDP response packet (swapped src/dst) wrapping `payload`. */
     fun buildUdpResponse(req: Udp, payload: ByteArray): ByteArray {
-        val ipLen = 20 + 8 + payload.size
+        // IP total-length and UDP length are 16-bit fields — an oversized
+        // answer must be cut rather than wrapped, with the DNS TC bit set so
+        // the resolver knows the message was truncated (payload IS a DNS
+        // wire message here: byte 2 bit 0x02 = TC).
+        val max = 65535 - 20 - 8
+        val wire = if (payload.size <= max) payload else payload.copyOf(max)
+            .also { if (it.size > 2) it[2] = (it[2].toInt() or 0x02).toByte() }
+        val ipLen = 20 + 8 + wire.size
         val out = ByteArray(ipLen)
         val bb = ByteBuffer.wrap(out)
         // IPv4 header
@@ -59,9 +66,9 @@ object Packet {
         // UDP header
         bb.putShort(req.dstPort.toShort())
         bb.putShort(req.srcPort.toShort())
-        bb.putShort((8 + payload.size).toShort())
+        bb.putShort((8 + wire.size).toShort())
         bb.putShort(0)                   // udp checksum optional on IPv4
-        bb.put(payload)
+        bb.put(wire)
         // IP checksum
         val c = ipChecksum(out, 0, 20)
         out[10] = (c shr 8).toByte(); out[11] = c.toByte()

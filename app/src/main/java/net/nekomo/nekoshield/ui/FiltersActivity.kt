@@ -45,7 +45,7 @@ class FiltersActivity : BaseActivity() {
         // Fetch enabled lists that have never been downloaded (e.g. defaults on a fresh install).
         // One attempt per process — a failed fetch must not loop through recreate().
         for (list in Blocklists.CATALOG)
-            if (p.enabledLists.contains(list.id) && Blocklists.sizeOnDisk(this, list.id) == 0
+            if (p.enabledLists.contains(list.id) && Blocklists.sizeOnDisk(this, list.id) == 0L
                 && autoFetch.add(list.id))
                 download(list)
 
@@ -69,12 +69,14 @@ class FiltersActivity : BaseActivity() {
 
     private fun listRow(list: Blocklists.Remote, removable: Boolean) {
         val enabled = p.enabledLists.contains(list.id)
-        val n = Blocklists.sizeOnDisk(this, list.id)
+        val bytes = Blocklists.sizeOnDisk(this, list.id)
+        val count = if (bytes > 0) Blocklists.domainCount(this, list.id) else 0
         val stamp = Blocklists.lastUpdate(this, list.id)
         val sub = buildString {
             append(list.desc)
-            if (n > 0) {
-                append(" · $n domains")
+            if (bytes > 0) {
+                if (count > 0) append(" · $count domains")
+                append(" · ${fmtBytes(bytes)}")
                 append(" · updated ${DateFormat.getDateInstance().format(Date(stamp))}")
             } else if (enabled && list.id in fetching) append(" · downloading…")
             else if (enabled) append(" · not downloaded — use Update all lists")
@@ -83,7 +85,7 @@ class FiltersActivity : BaseActivity() {
             val ids = p.enabledLists.toMutableSet()
             if (enabled) ids.remove(list.id) else {
                 ids.add(list.id)
-                if (n == 0) download(list)
+                if (bytes == 0L) download(list)
             }
             p.enabledLists = ids
             restartIfRunning()
@@ -92,6 +94,12 @@ class FiltersActivity : BaseActivity() {
             if (removable) confirmRemove(list)
             true
         }
+    }
+
+    private fun fmtBytes(b: Long): String = when {
+        b >= 1 shl 20 -> "%.1f MB".format(b / 1048576.0)
+        b >= 1 shl 10 -> "%.0f KB".format(b / 1024.0)
+        else -> "$b B"
     }
 
     private fun confirmRemove(list: Blocklists.Remote) {
@@ -129,8 +137,8 @@ class FiltersActivity : BaseActivity() {
             .setPositiveButton("Add & enable") { _, _ ->
                 val name = nameIn.text.toString().trim()
                 val url = urlIn.text.toString().trim()
-                if (name.isEmpty() || !url.startsWith("https://") && !url.startsWith("http://")) {
-                    Toast.makeText(ctx, "Need a name and an http(s) URL", Toast.LENGTH_SHORT).show()
+                if (name.isEmpty() || !url.startsWith("https://")) {
+                    Toast.makeText(ctx, "Need a name and an https:// URL", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 val entry = "$name|$url"
@@ -225,9 +233,10 @@ class FiltersActivity : BaseActivity() {
 
     companion object {
         /** List ids already auto-fetched this process, to avoid fetch→recreate loops. */
-        private val autoFetch = mutableSetOf<String>()
-        /** List ids with a fetch currently in flight. */
-        private val fetching = mutableSetOf<String>()
+        private val autoFetch = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        /** List ids with a fetch currently in flight — mutated on Dispatchers.IO,
+         * read on the main thread, so a plain set can corrupt under iteration. */
+        private val fetching = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         /** The live activity instance, if any — detached fetches refresh through it. */
         @Volatile private var live: FiltersActivity? = null
     }

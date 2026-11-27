@@ -1,6 +1,7 @@
 package net.nekomo.nekoshield.data
 
 import net.nekomo.nekoshield.dns.DnsResolver
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Built-in DNS provider presets + custom profile serialization. */
 object Providers {
@@ -39,7 +40,19 @@ object Providers {
         val p = line.split("|")
         if (p.size < 4) return null
         val proto = when (p[0]) { "udp" -> DnsResolver.Proto.UDP; "dot" -> DnsResolver.Proto.DOT; "doh" -> DnsResolver.Proto.DOH; else -> return null }
-        return DnsResolver.Upstream(proto, p[1], p[2].toIntOrNull() ?: 53, dohHost = p[1], label = p[3])
+        val host = p[1].trim()
+        // An empty host silently degrades to system DNS; a bad port SERVFAILs
+        // every query — reject both instead of storing a broken profile.
+        if (host.isEmpty()) return null
+        val port = p[2].trim().toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+        // DoH goes through OkHttp's Request.Builder.url — validate the
+        // endpoint is a well-formed http(s) URL up front.
+        if (proto == DnsResolver.Proto.DOH) {
+            val url = host.toHttpUrlOrNull() ?: return null
+            if (url.scheme != "https" && url.scheme != "http") return null
+        }
+        return DnsResolver.Upstream(proto, host, port, dohHost = host, label = p[3])
     }
 
     fun serializeCustom(u: DnsResolver.Upstream): String {

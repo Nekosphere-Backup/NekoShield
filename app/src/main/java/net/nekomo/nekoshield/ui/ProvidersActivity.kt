@@ -84,7 +84,7 @@ class ProvidersActivity : BaseActivity() {
                     p.useCustom = true
                     restartIfRunning()
                     recreate()
-                } else Toast.makeText(ctx, "Check the host and port", Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(ctx, "Check the host, port and protocol", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
             .show()

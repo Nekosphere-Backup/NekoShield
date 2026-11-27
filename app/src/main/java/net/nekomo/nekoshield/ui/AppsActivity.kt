@@ -38,7 +38,9 @@ class AppsActivity : BaseActivity() {
             val r = row(label, app.packageName, if (isEx) "BYPASS" else "") {
                 if (excluded.contains(app.packageName)) excluded.remove(app.packageName)
                 else excluded.add(app.packageName)
-                p.excludedApps = excluded
+                // putStringSet keeps a live reference — hand it a snapshot so
+                // later mutations don't bypass the SharedPreferences contract.
+                p.excludedApps = excluded.toSet()
                 restartIfRunning()
                 recreate()
             }

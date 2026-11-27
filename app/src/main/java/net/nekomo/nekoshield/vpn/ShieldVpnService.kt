@@ -101,7 +101,10 @@ class ShieldVpnService : VpnService() {
 
         tun = builder.establish()
         android.util.Log.i("NekoShield", "establish -> ${if (tun == null) "null (DENIED)" else "ok"}")
-        if (tun == null) { stopSelf(); return }
+        // Even the failure path must call startForeground within the ~5s
+        // window — the service was launched via startForegroundService, so a
+        // bare stopSelf() crashes with ForegroundServiceDidNotStartInTime.
+        if (tun == null) { foregroundNotify(); stopSelf(); return }
 
         // startForeground within the ~5s window: blocklists can take seconds
         // to load, so notify first and build the filter on the read thread.
@@ -146,7 +149,7 @@ class ShieldVpnService : VpnService() {
     private fun fetchMissingLists(prefs: Prefs) {
         if (missingFetched) return
         val missing = Blocklists.allLists(prefs).filter {
-            prefs.enabledLists.contains(it.id) && Blocklists.sizeOnDisk(this, it.id) == 0
+            prefs.enabledLists.contains(it.id) && Blocklists.sizeOnDisk(this, it.id) == 0L
         }
         if (missing.isEmpty()) return
         missingFetched = true
@@ -158,6 +161,10 @@ class ShieldVpnService : VpnService() {
                     ok = true
                 } catch (_: Exception) {}
             }
+            // Clear the once-flag before refreshing: a failed download must
+            // not permanently disable an enabled list — the next start or
+            // refresh gets another shot.
+            missingFetched = false
             if (ok && running)
                 android.os.Handler(android.os.Looper.getMainLooper()).post { refresh() }
         }.apply { isDaemon = true; name = "ns-list-fetch" }.start()
@@ -181,6 +188,7 @@ class ShieldVpnService : VpnService() {
             if (udp.payloadLen < 12) continue
             val parsed = DnsMessage.parseQuery(java.nio.ByteBuffer.wrap(udp.payload, 0, udp.payloadLen))
             if (parsed == null) continue // don't forward garbage upstream
+            if (parsed.firstName.isEmpty()) continue // no question to filter or resolve
             val qname = parsed.firstName
             val qcopy = udp.payload.copyOf(udp.payloadLen)
 
@@ -252,7 +260,15 @@ class ShieldVpnService : VpnService() {
         runCatching { DnsResolver.closePersistent() }
         runCatching { tun?.close() }
         tun = null
+        // Wait for the read thread to die before a restart can establish()
+        // the next tunnel: the kernel recycles the fd number, and a stale
+        // reader would slurp packets out of the NEW tun interface.
+        val old = thread
         thread = null
+        runCatching { old?.join(500) }
+        // This generation's worker pool dies with its tunnel (a new pool is
+        // built in start()); the loop's own shutdownNow is a second safety net.
+        pool.shutdownNow()
         if (!restart) Prefs.get(this).enabled = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         broadcast()
