@@ -10,14 +10,19 @@ import net.nekomo.nekoshield.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-/** GitHub-releases in-app updater — check, download, install. */
+/** In-app updater — checks the centralized release hub first (primary host,
+ * then its mirror), with GitHub releases as the deepest fallback tier. */
 object Updater {
 
     private const val REPO = "Nekomo-App/NekoShield"
     private const val API = "https://api.github.com/repos/$REPO/releases"
+    private const val HUB_PRIMARY = "https://nekoxapp.netlify.app/dl"
+    private const val HUB_MIRROR = "https://n3k0-dl.netlify.app"
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -30,37 +35,72 @@ object Updater {
         val notes: String,
         val apkUrl: String,
         val prerelease: Boolean,
+        val sha256: String? = null,
+        val size: Long = 0,
+        val altUrls: List<String> = emptyList(),
     )
 
-    /** Newest release whose tag is numerically newer than the installed version.
-     * null = checked and you're current; throws when GitHub can't be reached. */
-    fun fetchUpdate(): Release? {
-        val req = Request.Builder().url(API).header("Accept", "application/vnd.github+json").build()
-        http.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) throw java.io.IOException("github ${res.code}")
-            val arr = JSONArray(res.body?.string() ?: return null)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                if (o.optBoolean("draft")) continue
-                val tag = o.optString("tag_name")
-                if (!isNewer(tag, BuildConfig.VERSION_NAME)) continue
-                val assets = o.optJSONArray("assets") ?: continue
-                var apk: String? = null
-                for (j in 0 until assets.length()) {
-                    val a = assets.getJSONObject(j)
-                    if (a.optString("name").endsWith(".apk")) {
-                        apk = a.optString("browser_download_url"); break
-                    }
-                }
-                if (apk != null) return Release(
-                    tag = tag,
-                    title = o.optString("name").ifEmpty { tag },
-                    notes = o.optString("body"),
-                    apkUrl = apk,
-                    prerelease = o.optBoolean("prerelease"))
-            }
-            return null
+    /** Mirror twin of a hub file URL — the mirror hosts the same dl/ tree at its root. */
+    private fun mirrorUrl(url: String): String = url.replace("$HUB_PRIMARY/", "$HUB_MIRROR/")
+
+    private fun getJson(url: String): String? = try {
+        http.newCall(Request.Builder().url(url).build()).execute().use { res ->
+            if (res.isSuccessful) res.body?.string() else null
         }
+    } catch (_: Exception) { null }
+
+    /** Hub manifest (dl/nekoshield/latest.json) — flat object with apkUrl + hashes. */
+    private fun fetchHub(base: String): Release? {
+        val body = getJson("$base/nekoshield/latest.json") ?: return null
+        val o = JSONObject(body)
+        val tag = o.optString("version").ifEmpty { o.optString("versionName") }
+        if (tag.isEmpty()) return null
+        val code = o.optLong("versionCode", 0)
+        if (code > 0 && code <= BuildConfig.VERSION_CODE) return null
+        if (code <= 0 && !isNewer(tag, BuildConfig.VERSION_NAME)) return null
+        val apk = o.optString("apkUrl").ifEmpty { o.optString("url") }
+        if (!apk.startsWith("https://")) return null
+        val mirror = mirrorUrl(apk)
+        return Release(
+            tag = tag,
+            title = o.optString("name").ifEmpty { tag },
+            notes = o.optString("notes"),
+            apkUrl = apk,
+            prerelease = o.optString("channel") != "stable",
+            sha256 = o.optString("sha256").ifEmpty { null },
+            size = o.optLong("size", 0),
+            altUrls = if (mirror != apk) listOf(mirror) else emptyList())
+    }
+
+    /** Newest release whose tag is numerically newer than the installed version.
+     * null = checked and you're current; throws when nothing can be reached. */
+    fun fetchUpdate(): Release? {
+        // Hub first — primary host, then its mirror — then GitHub as last resort.
+        fetchHub(HUB_PRIMARY)?.let { return it }
+        fetchHub(HUB_MIRROR)?.let { return it }
+        val body = getJson(API) ?: throw java.io.IOException("no update source reachable")
+        val arr = JSONArray(body)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optBoolean("draft")) continue
+            val tag = o.optString("tag_name")
+            if (!isNewer(tag, BuildConfig.VERSION_NAME)) continue
+            val assets = o.optJSONArray("assets") ?: continue
+            var apk: String? = null
+            for (j in 0 until assets.length()) {
+                val a = assets.getJSONObject(j)
+                if (a.optString("name").endsWith(".apk")) {
+                    apk = a.optString("browser_download_url"); break
+                }
+            }
+            if (apk != null) return Release(
+                tag = tag,
+                title = o.optString("name").ifEmpty { tag },
+                notes = o.optString("body"),
+                apkUrl = apk,
+                prerelease = o.optBoolean("prerelease"))
+        }
+        return null
     }
 
     /** "v0.1.1-alpha" > "0.1.0" — compares numeric dot-segments, ignores suffixes. */
@@ -76,31 +116,51 @@ object Updater {
         return false
     }
 
-    /** Streams the APK to cache and returns the file, or null on failure. */
-    fun download(ctx: Context, url: String, onProgress: (Int) -> Unit = {}): File? {
+    /** Streams the APK to cache and returns the file, or null on failure.
+     * Tries each mirror URL in turn; when the manifest published a sha256/size,
+     * a mismatching file is deleted instead of handed to the installer. */
+    fun download(ctx: Context, url: String, onProgress: (Int) -> Unit = {},
+                 altUrls: List<String> = emptyList(), sha256: String? = null, size: Long = 0): File? {
         val out = File(ctx.cacheDir, "nekoshield-update.apk")
-        try {
-            http.newCall(Request.Builder().url(url).build()).execute().use { res ->
-                if (!res.isSuccessful) return null
-                val body = res.body ?: return null
-                val total = body.contentLength()
-                body.byteStream().use { ins ->
-                    out.outputStream().use { fos ->
-                        val buf = ByteArray(64 * 1024)
-                        var done = 0L
-                        while (true) {
-                            val n = ins.read(buf); if (n < 0) break
-                            fos.write(buf, 0, n); done += n
-                            if (total > 0) onProgress(((done * 100) / total).toInt())
+        for (u in listOf(url) + altUrls) {
+            try {
+                var ok = false
+                http.newCall(Request.Builder().url(u).build()).execute().use { res ->
+                    if (!res.isSuccessful) return@use
+                    val body = res.body ?: return@use
+                    val total = if (size > 0) size else body.contentLength()
+                    body.byteStream().use { ins ->
+                        out.outputStream().use { fos ->
+                            val buf = ByteArray(64 * 1024)
+                            var done = 0L
+                            while (true) {
+                                val n = ins.read(buf); if (n < 0) break
+                                fos.write(buf, 0, n); done += n
+                                if (total > 0) onProgress(((done * 100) / total).toInt().coerceIn(0, 100))
+                            }
                         }
                     }
+                    ok = true
                 }
+                if (!ok || out.length() <= 0) continue
+                if (size > 0 && out.length() != size) { out.delete(); continue }
+                if (sha256 != null && sha256File(out) != sha256.lowercase()) { out.delete(); continue }
+                return out
+            } catch (_: Exception) {
+                out.delete()
             }
-            return if (out.length() > 0) out else null
-        } catch (_: Exception) {
-            out.delete(); return null
         }
+        return null
     }
+
+    private fun sha256File(f: File): String? = try {
+        val d = MessageDigest.getInstance("SHA-256")
+        f.inputStream().use { ins ->
+            val buf = ByteArray(64 * 1024)
+            while (true) { val n = ins.read(buf); if (n < 0) break; d.update(buf, 0, n) }
+        }
+        d.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) { null }
 
     /** True when installs from this app are already permitted, or we've asked. */
     fun canInstall(ctx: Context): Boolean =

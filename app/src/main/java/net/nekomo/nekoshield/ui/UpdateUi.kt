@@ -41,7 +41,8 @@ object UpdateUi {
         ctx.lifecycleScope.launch {
             var last = -1
             val apk = withContext(Dispatchers.IO) {
-                Updater.download(ctx, rel.apkUrl) { pct ->
+                Updater.download(ctx, rel.apkUrl, altUrls = rel.altUrls,
+                    sha256 = rel.sha256, size = rel.size) { pct ->
                     if (pct / 10 != last / 10) { last = pct }
                 }
             }
