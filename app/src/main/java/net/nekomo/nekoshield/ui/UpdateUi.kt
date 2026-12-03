@@ -42,9 +42,9 @@ object UpdateUi {
             var last = -1
             val apk = withContext(Dispatchers.IO) {
                 Updater.download(ctx, rel.apkUrl, altUrls = rel.altUrls,
-                    sha256 = rel.sha256, size = rel.size) { pct ->
+                    sha256 = rel.sha256, size = rel.size, onProgress = { pct ->
                     if (pct / 10 != last / 10) { last = pct }
-                }
+                })
             }
             if (apk == null) {
                 Toast.makeText(ctx, "Download failed — try again later", Toast.LENGTH_LONG).show()
