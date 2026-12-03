@@ -15,8 +15,9 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
-/** In-app updater — checks the centralized release hub first (primary host,
- * then its mirror), with GitHub releases as the deepest fallback tier. */
+/** In-app updater — checks GitHub releases first; the centralized release hub
+ * (primary host, then its mirror) is the automatic backup whenever GitHub is
+ * unreachable or a download fails. */
 object Updater {
 
     private const val REPO = "Nekomo-App/NekoShield"
@@ -75,10 +76,10 @@ object Updater {
     /** Newest release whose tag is numerically newer than the installed version.
      * null = checked and you're current; throws when nothing can be reached. */
     fun fetchUpdate(): Release? {
-        // Hub first — primary host, then its mirror — then GitHub as last resort.
-        fetchHub(HUB_PRIMARY)?.let { return it }
-        fetchHub(HUB_MIRROR)?.let { return it }
-        val body = getJson(API) ?: throw java.io.IOException("no update source reachable")
+        // Fetch the hub manifest alongside — it backs up GitHub (offer when
+        // GitHub is unreachable, retry URLs + hash verification when it isn't).
+        val hub = fetchHub(HUB_PRIMARY) ?: fetchHub(HUB_MIRROR)
+        val body = getJson(API) ?: return hub ?: throw java.io.IOException("no update source reachable")
         val arr = JSONArray(body)
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
@@ -93,14 +94,25 @@ object Updater {
                     apk = a.optString("browser_download_url"); break
                 }
             }
-            if (apk != null) return Release(
-                tag = tag,
-                title = o.optString("name").ifEmpty { tag },
-                notes = o.optString("body"),
-                apkUrl = apk,
-                prerelease = o.optBoolean("prerelease"))
+            if (apk != null) {
+                // Retry targets when the GitHub download fails — the hub/mirror
+                // copies of the same file (asset name == hub file name). The
+                // hub manifest for the same version supplies hash/size checks.
+                val name = apk.substringAfterLast('/')
+                val verify = hub?.takeIf { it.tag.removePrefix("v") == tag.removePrefix("v") }
+                return Release(
+                    tag = tag,
+                    title = o.optString("name").ifEmpty { tag },
+                    notes = o.optString("body"),
+                    apkUrl = apk,
+                    prerelease = o.optBoolean("prerelease"),
+                    sha256 = verify?.sha256,
+                    size = verify?.size ?: 0,
+                    altUrls = listOf("$HUB_PRIMARY/nekoshield/$name", "$HUB_MIRROR/nekoshield/$name"))
+            }
         }
-        return null
+        // GitHub is reachable but has nothing newer — a newer hub offer still wins.
+        return hub
     }
 
     /** "v0.1.1-alpha" > "0.1.0" — compares numeric dot-segments, ignores suffixes. */
